@@ -1,0 +1,77 @@
+rules_version = '2';
+
+// FoodBridge security rules. The server enforces every rule the UI shows:
+// roles, ownership, valid fields, and the listing status machine
+// available -> claimed -> collected  (claimed -> available = release, available -> cancelled = withdraw).
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function profile() { return get(/databases/$(database)/documents/users/$(uid())).data; }
+    function hasRole(r) { return signedIn() && exists(/databases/$(database)/documents/users/$(uid())) && profile().role == r; }
+    function changedOnly(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    match /users/{userId} {
+      allow read: if signedIn();
+      allow create: if signedIn() && userId == uid()
+        && request.resource.data.role in ['donor', 'receiver']
+        && request.resource.data.organisation is string
+        && request.resource.data.organisation.size() > 0
+        && request.resource.data.organisation.size() <= 60;
+      // Profile can be edited, but the role cannot be changed after sign-up.
+      allow update: if signedIn() && userId == uid() && request.resource.data.role == resource.data.role;
+      allow delete: if false;
+    }
+
+    match /listings/{listingId} {
+      allow read: if signedIn();
+
+      allow create: if hasRole('donor')
+        && request.resource.data.donorId == uid()
+        && request.resource.data.status == 'available'
+        && request.resource.data.claimedBy == null
+        && request.resource.data.servings is int
+        && request.resource.data.servings >= 1 && request.resource.data.servings <= 500
+        && request.resource.data.description is string
+        && request.resource.data.description.size() >= 5 && request.resource.data.description.size() <= 500
+        && request.resource.data.title is string && request.resource.data.title.size() <= 60
+        && request.resource.data.pickupPoint is string && request.resource.data.pickupPoint.size() >= 2
+        && request.resource.data.dietType in ['veg', 'vegan', 'non-veg']
+        && request.resource.data.shelfLifeHours is number
+        && request.resource.data.shelfLifeHours > 0 && request.resource.data.shelfLifeHours <= 24
+        && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time;
+
+      allow update: if signedIn() && (
+        // Receiver claims available, unexpired food (not their own).
+        (hasRole('receiver')
+          && resource.data.status == 'available'
+          && resource.data.expiresAt > request.time
+          && resource.data.donorId != uid()
+          && request.resource.data.status == 'claimed'
+          && request.resource.data.claimedBy == uid()
+          && changedOnly(['status', 'claimedBy', 'claimerName', 'claimedAt']))
+        ||
+        // Claimer releases the claim.
+        (resource.data.status == 'claimed' && resource.data.claimedBy == uid()
+          && request.resource.data.status == 'available'
+          && request.resource.data.claimedBy == null
+          && changedOnly(['status', 'claimedBy', 'claimerName', 'claimedAt']))
+        ||
+        // Donor or claimer confirms collection.
+        (resource.data.status == 'claimed'
+          && (resource.data.donorId == uid() || resource.data.claimedBy == uid())
+          && request.resource.data.status == 'collected'
+          && changedOnly(['status', 'collectedAt']))
+        ||
+        // Donor withdraws an unclaimed listing.
+        (resource.data.status == 'available' && resource.data.donorId == uid()
+          && request.resource.data.status == 'cancelled'
+          && changedOnly(['status']))
+      );
+
+      allow delete: if false;
+    }
+  }
+}
